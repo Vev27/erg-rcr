@@ -31,6 +31,7 @@ nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:#fff;border-t
 nav button{flex:1;border-radius:0;background:none;color:var(--dim);min-height:60px}
 nav button.on{color:var(--ink);box-shadow:inset 0 3px 0 var(--acc)}
 .banner{background:#fff4d6;border:1px solid var(--warn);border-radius:12px;padding:10px 12px;margin-bottom:12px}
+.banner.bad{background:#fde8e8;border-color:var(--bad)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
@@ -45,7 +46,11 @@ nav button.on{color:var(--ink);box-shadow:inset 0 3px 0 var(--acc)}
 <div id="bannerNoBt" class="banner" hidden>Le Bluetooth web n'est pas disponible ici. Ouvre la page dans Chrome (ou Edge) sur Android ou Windows, à une adresse en https:// (voir le mode d'emploi). Une page ouverte directement depuis le fichier ne peut pas utiliser le Bluetooth.</div>
 <div id="bannerRecover" class="banner" hidden>
   <div id="recoverText"></div>
-  <div class="row" style="margin-top:8px"><button id="btRecoverExport" class="ok">Exporter le .fit</button><button id="btRecoverDrop">Effacer</button></div>
+  <div class="row" style="margin-top:8px"><button id="btRecoverResume" class="acc" hidden>Reprendre l'activité</button><button id="btRecoverExport" class="ok">Exporter le .fit</button><button id="btRecoverDrop">Effacer</button></div>
+</div>
+<div id="bannerLink" class="banner bad" hidden>
+  <div id="linkText"></div>
+  <div class="row" style="margin-top:8px"><button id="btLinkRe" class="acc">Reconnecter le home trainer</button></div>
 </div>
 
 <!-- ===================== ROULER ===================== -->
@@ -189,12 +194,28 @@ nav button.on{color:var(--ink);box-shadow:inset 0 3px 0 var(--acc)}
     <pre id="log"></pre>
     <div class="row" style="margin-top:8px"><button id="btCopyLog">Copier le journal</button><button id="btNewAct">Nouvelle activité (efface l'enregistrement)</button></div>
   </div>
+  <div class="card muted">
+    Version 3 (21/12/2026). Toutes les activités sont gardées dans l'onglet « Historique » (sur ce téléphone, dans ce navigateur). Si le téléphone met l'appli en veille (passage prolongé dans une autre appli), la séance se met en pause toute seule et repart dès que les données du home trainer reviennent. Si Chrome a rechargé la page, touche « Reprendre l'activité » dans le bandeau jaune.
+  </div>
+</section>
+
+<!-- ===================== HISTORIQUE ===================== -->
+<section id="vHist" class="view">
+<style>
+.act{background:var(--panel);border-radius:12px;padding:10px 12px;margin-bottom:10px}
+.act .t{font-weight:700}
+.act .live{color:var(--warn);font-weight:700}
+.act .row{margin-top:8px}
+</style>
+  <div id="histList"></div>
+  <p class="muted" id="histInfo"></p>
 </section>
 </main>
 
 <nav>
   <button id="nRide" class="on">Rouler</button>
   <button id="nWork">Séance</button>
+  <button id="nHist">Historique</button>
   <button id="nSet">Réglages</button>
 </nav>
 
@@ -511,6 +532,11 @@ function log(s) {
 }
 const hex = dv => Array.from(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength)).map(b => b.toString(16).padStart(2, '0')).join(' ');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const waitVisible = () => new Promise(r => {
+  if (document.visibilityState === 'visible') return r();
+  const f = () => { if (document.visibilityState === 'visible') { document.removeEventListener('visibilitychange', f); r(); } };
+  document.addEventListener('visibilitychange', f);
+});
 
 // ---------------- Sons ----------------
 let actx = null;
@@ -540,7 +566,6 @@ async function keepAwake(on) {
     if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
   } catch (e) { log('Maintien de l\'écran allumé refusé : ' + e.message); }
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && rec.state === 'running') keepAwake(true); });
 
 // ---------------- Données en direct ----------------
 const live = { power: null, cad: null, tSpeed: null, hr: null, tBike: 0, tHr: 0, pHist: [], cHist: [] };
@@ -551,30 +576,54 @@ const curPower = () => fresh(live.tBike) ? avgHist(live.pHist) : null;
 const curCad = () => fresh(live.tBike) ? avgHist(live.cHist) : null;
 const curHr = () => fresh(live.tHr) ? live.hr : (fresh(live.tBike) && live.hrTrainer ? live.hrTrainer : null);
 
+// ---------------- Reconnexion automatique (home trainer et cardio) ----------------
+// Pendant une activité, on réessaie sans limite ; sinon 6 essais.
+async function reconnectLoop(obj, name, dot) {
+  if (obj.reconnecting || !obj.dev || obj.connected) return;
+  obj.reconnecting = true; let n = 0;
+  try {
+    while (!obj.connected && !obj.userClosed) {
+      const active = rec.state === 'running' || rec.state === 'paused';
+      if (n >= 6 && !active) break;
+      if (n >= 6 && document.visibilityState === 'hidden') await waitVisible();
+      n++; setDot(dot, 'wait'); log(name + ' : reconnexion, essai ' + n + '…');
+      await sleep(n <= 6 ? 1500 : 5000);
+      if (obj.connected) break;
+      try { await obj.connect(); } catch (e) { setDot(dot, ''); log(name + ' : échec (' + e.message + ')'); }
+    }
+  } finally { obj.reconnecting = false; }
+  if (!obj.connected) { setDot(dot, ''); log(name + ' : reconnexion impossible, touche « ' + name + ' » pour relancer.'); }
+}
+
 // ---------------- Home trainer FTMS ----------------
 const FTMS = 0x1826, IBD = 0x2AD2, CP = 0x2AD9, STATUS = 0x2ADA, PRANGE = 0x2AD8;
 const RES = { 1: 'OK', 2: 'commande non prise en charge', 3: 'paramètre invalide', 4: 'échec', 5: 'contrôle non autorisé' };
 const OPN = { 0: 'prise de contrôle', 1: 'reset', 5: 'puissance cible', 7: 'start', 8: 'stop/pause', 0x11: 'simulation' };
 const trainer = {
   dev: null, cp: null, connected: false, control: false, q: Promise.resolve(), busy: false, pending: null,
-  last: null, lastSentAt: 0, range: [0, 2000], waiters: [], lastCtrlReq: 0, retries: 0, userClosed: false,
+  last: null, lastSentAt: 0, range: [0, 2000], waiters: [], lastCtrlReq: 0, reconnecting: false, userClosed: false,
 
   async pick() {
-    this.dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [FTMS] }, { namePrefix: 'RCR' }, { namePrefix: 'Van' }, { namePrefix: 'VR' }], optionalServices: [FTMS, 0x1818, 0x180D, 0x180A] });
-    this.dev.addEventListener('gattserverdisconnected', () => this.onDisconnect());
-    log('Home trainer choisi : ' + (this.dev.name || '(sans nom)'));
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [FTMS] }, { namePrefix: 'RCR' }, { namePrefix: 'Van' }, { namePrefix: 'VR' }], optionalServices: [FTMS, 0x1818, 0x180D, 0x180A] });
+    this.attach(dev);
+    log('Home trainer choisi : ' + (dev.name || '(sans nom)'));
     await this.connect();
+  },
+  attach(dev) {
+    this.dev = dev;
+    if (dev.name) LS.set('trainerName', dev.name);
+    dev.addEventListener('gattserverdisconnected', () => this.onDisconnect());
   },
   async connect() {
     setDot('dotTrainer', 'wait');
     const srv = await this.dev.gatt.connect();
     const svc = await srv.getPrimaryService(FTMS);
     const ibd = await svc.getCharacteristic(IBD);
-    ibd.addEventListener('characteristicvaluechanged', e => onBikeData(e.target.value));
+    if (!ibd._ergListen) { ibd._ergListen = true; ibd.addEventListener('characteristicvaluechanged', e => onBikeData(e.target.value)); }
     await ibd.startNotifications();
     try {
       const st = await svc.getCharacteristic(STATUS);
-      st.addEventListener('characteristicvaluechanged', e => this.onStatus(e.target.value));
+      if (!st._ergListen) { st._ergListen = true; st.addEventListener('characteristicvaluechanged', e => this.onStatus(e.target.value)); }
       await st.startNotifications();
     } catch (e) { log('Pas de caractéristique « statut » (pas grave).'); }
     try {
@@ -583,9 +632,9 @@ const trainer = {
       log('Plage de puissance du home trainer : ' + this.range[0] + ' à ' + this.range[1] + ' W');
     } catch (e) {}
     this.cp = await svc.getCharacteristic(CP);
-    this.cp.addEventListener('characteristicvaluechanged', e => this.onCp(e.target.value));
+    if (!this.cp._ergListen) { this.cp._ergListen = true; this.cp.addEventListener('characteristicvaluechanged', e => this.onCp(e.target.value)); }
     await this.cp.startNotifications();
-    this.connected = true; this.retries = 0; this.control = false;
+    this.connected = true; this.control = false; linkOverride = false;
     setDot('dotTrainer', 'on');
     log('Home trainer connecté.');
     await this.requestControl();
@@ -648,18 +697,14 @@ const trainer = {
       if (this.pending) { const n = this.pending; this.pending = null; this.send(n); }
     });
   },
-  async onDisconnect() {
+  onDisconnect() {
+    const was = this.connected;
     this.connected = false; this.control = false; this.busy = false; this.pending = null;
     this.waiters.splice(0).forEach(w => w.res(null));
     setDot('dotTrainer', '');
     if (this.userClosed) return;
-    log('Home trainer déconnecté.');
-    while (this.retries < 6 && !this.connected) {
-      this.retries++;
-      log('Reconnexion, essai ' + this.retries + '…');
-      try { await sleep(1500); await this.connect(); return; } catch (e) { log('Échec : ' + e.message); }
-    }
-    if (!this.connected) { log('Reconnexion impossible : touche « Home trainer » pour relancer.'); this.retries = 0; }
+    if (was) log('Home trainer déconnecté.');
+    reconnectLoop(this, 'Home trainer', 'dotTrainer');
   }
 };
 function onBikeData(dv) {
@@ -682,52 +727,79 @@ function onBikeData(dv) {
 
 // ---------------- Ceinture cardio ----------------
 const hrm = {
-  dev: null, connected: false, retries: 0,
+  dev: null, connected: false, reconnecting: false,
   async pick() {
-    this.dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [0x180D] }] });
-    this.dev.addEventListener('gattserverdisconnected', () => this.onDisconnect());
-    log('Cardio choisi : ' + (this.dev.name || '(sans nom)'));
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [0x180D] }] });
+    this.attach(dev);
+    log('Cardio choisi : ' + (dev.name || '(sans nom)'));
     await this.connect();
+  },
+  attach(dev) {
+    this.dev = dev;
+    if (dev.name) LS.set('hrName', dev.name);
+    dev.addEventListener('gattserverdisconnected', () => this.onDisconnect());
   },
   async connect() {
     setDot('dotHr', 'wait');
     const srv = await this.dev.gatt.connect();
     const ch = await (await srv.getPrimaryService(0x180D)).getCharacteristic(0x2A37);
-    ch.addEventListener('characteristicvaluechanged', e => {
-      const dv = e.target.value; const f = dv.getUint8(0);
-      live.hr = (f & 1) ? dv.getUint16(1, true) : dv.getUint8(1); live.tHr = performance.now();
-    });
-    await ch.startNotifications();
-    this.connected = true; this.retries = 0; setDot('dotHr', 'on'); log('Cardio connecté.');
-  },
-  async onDisconnect() {
-    this.connected = false; setDot('dotHr', ''); log('Cardio déconnecté.');
-    while (this.retries < 6 && !this.connected) {
-      this.retries++;
-      try { await sleep(1500); await this.connect(); return; } catch (e) { log('Reconnexion cardio : ' + e.message); }
+    if (!ch._ergListen) {
+      ch._ergListen = true;
+      ch.addEventListener('characteristicvaluechanged', e => {
+        const dv = e.target.value; const f = dv.getUint8(0);
+        live.hr = (f & 1) ? dv.getUint16(1, true) : dv.getUint8(1); live.tHr = performance.now();
+      });
     }
-    this.retries = 0;
+    await ch.startNotifications();
+    this.connected = true; setDot('dotHr', 'on'); log('Cardio connecté.');
+  },
+  onDisconnect() {
+    const was = this.connected;
+    this.connected = false; setDot('dotHr', ''); if (was) log('Cardio déconnecté.');
+    reconnectLoop(this, 'Cardio', 'dotHr');
   }
 };
 function setDot(id, st) { $(id).className = 'dot' + (st ? ' ' + st : ''); }
 async function btConnect(obj, name) {
   if (!navigator.bluetooth) { $('bannerNoBt').hidden = false; return; }
   try {
-    if (obj.dev && !obj.connected) { obj.retries = 0; await obj.connect(); }
+    if (obj.dev && !obj.connected) { await obj.connect(); }
     else if (!obj.connected) await obj.pick();
-  } catch (e) { setDot(obj === trainer ? 'dotTrainer' : 'dotHr', ''); log(name + ' : ' + e.message); msg(name + ' : connexion impossible (' + e.message + ')'); }
+  } catch (e) {
+    setDot(obj === trainer ? 'dotTrainer' : 'dotHr', '');
+    log(name + ' : ' + e.message);
+    // appareil connu mais injoignable : on repasse par la liste de choix
+    if (obj.dev && !obj.connected && /not found|unknown|unsupported|no longer|out of range|failed/i.test(e.message)) {
+      try { await obj.pick(); return; } catch (e2) { log(name + ' : ' + e2.message); }
+    }
+    msg(name + ' : connexion impossible (' + e.message + ')');
+  }
 }
 $('btTrainer').onclick = () => btConnect(trainer, 'Home trainer');
 $('btHr').onclick = () => btConnect(hrm, 'Cardio');
+$('btLinkRe').onclick = () => btConnect(trainer, 'Home trainer');
+
+// Après un rechargement de la page : tente de retrouver les appareils déjà autorisés
+async function reconnectKnown() {
+  if (!navigator.bluetooth || !navigator.bluetooth.getDevices) { log('Reconnexion automatique non disponible ici : touche « Home trainer ».'); return; }
+  try {
+    const devs = await navigator.bluetooth.getDevices();
+    const tn = LS.get('trainerName', null), hn = LS.get('hrName', null);
+    for (const d of devs) {
+      if (!trainer.dev && tn && d.name === tn) { trainer.attach(d); reconnectLoop(trainer, 'Home trainer', 'dotTrainer'); }
+      else if (!hrm.dev && hn && d.name === hn) { hrm.attach(d); reconnectLoop(hrm, 'Cardio', 'dotHr'); }
+    }
+  } catch (e) { log('Appareils connus : ' + e.message); }
+}
 
 // ---------------- Séance ----------------
-let workout = null; // {name, steps, starts, total}
+let workout = null; // {name, src, steps, starts, total}
 function makeWorkout(name, text) {
   const r = parseWorkout(text);
   if (r.errors.length) return { r };
   const starts = []; let t = 0;
   for (const s of r.steps) { starts.push(t); t += s.dur; }
-  return { r, w: { name, steps: r.steps, starts, total: t } };
+  return { r, w: { name, src: text, steps: r.steps, starts, total: t } };
 }
 const wk = { elapsed: 0, idx: -1, done: false, bias: 0, lastBeep: null };
 function stepIndexAt(t) {
@@ -739,6 +811,8 @@ function stepIndexAt(t) {
 // ---------------- Enregistrement ----------------
 const rec = { state: 'idle', recs: [], pauses: [], lap: 0, dist: 0, lastSec: 0, pauseFrom: null, lapSum: 0, lapN: 0, exported: false, startedAt: null };
 let mode = 'erg', gear = 14;
+let autoPaused = false;   // pause déclenchée par l'appli (veille, liaison perdue)
+let linkOverride = false; // l'utilisateur a choisi de repartir sans home trainer
 
 function nowSec() { return Math.floor(Date.now() / 1000); }
 function curSpeed() { // m/s : vitesse d'une route virtuelle calculée depuis la puissance
@@ -767,6 +841,49 @@ function freeControl() {
   if (!workout || wk.done || wk.idx < 0) return true;
   return workout.steps[wk.idx].free;
 }
+
+// ---------------- Pause / reprise ----------------
+function autoPause(reason, fromSec) {
+  rec.state = 'paused'; rec.pauseFrom = fromSec; autoPaused = true;
+  saveActivity(); log('Pause automatique : ' + reason + '.');
+}
+function resumeRun(auto) {
+  const s = nowSec();
+  if (rec.pauseFrom !== null && s > rec.pauseFrom) rec.pauses.push({ from: rec.pauseFrom, to: s });
+  rec.pauseFrom = null; rec.lastSec = Math.max(rec.lastSec, s - 1); rec.state = 'running';
+  lastTick = performance.now(); keepAwake(true);
+  linkOverride = !auto && !!trainer.dev && !trainer.connected;
+  autoPaused = false;
+  if (auto) { log('Reprise automatique.'); beepLong(); msg('Liaison rétablie : la séance reprend là où elle s\'était arrêtée.'); }
+  else msg('');
+  control();
+}
+
+// ---------------- Retour sur l'appli : on vérifie les liaisons ----------------
+function checkLinks() {
+  for (const [obj, name, dot] of [[trainer, 'Home trainer', 'dotTrainer'], [hrm, 'Cardio', 'dotHr']]) {
+    if (!obj.dev) continue;
+    if (obj.connected && !obj.dev.gatt.connected) { log(name + ' : liaison perdue pendant la veille.'); obj.onDisconnect(); }
+    else if (!obj.connected) reconnectLoop(obj, name, dot);
+  }
+  if (trainer.connected && (rec.state === 'running' || rec.state === 'paused')) {
+    trainer.lastCtrlReq = 0; trainer.reclaim(); // reprend le contrôle et renvoie la consigne
+    const since = performance.now();
+    setTimeout(() => { // la liaison semble ouverte mais plus rien n'arrive : on la relance
+      if (trainer.connected && live.tBike < since && document.visibilityState === 'visible' && (rec.state === 'running' || autoPaused)) {
+        log('Plus aucune donnée du home trainer : on relance la liaison.');
+        try { trainer.dev.gatt.disconnect(); } catch (e) {}
+        if (trainer.connected) trainer.onDisconnect();
+      }
+    }, 5000);
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { if (rec.state === 'running' || rec.state === 'paused') saveActivity(); return; }
+  if (rec.state === 'running' || autoPaused) keepAwake(true);
+  checkLinks();
+});
+window.addEventListener('pagehide', () => { if (rec.state === 'running' || rec.state === 'paused') saveActivity(); });
 
 // ---------------- Pilotage ----------------
 let lastCtrlSec = 0;
@@ -797,7 +914,17 @@ function control() {
 let lastTick = performance.now();
 function tick() {
   const now = performance.now();
-  const dt = Math.min((now - lastTick) / 1000, 120); lastTick = now;
+  const gap = now - lastTick;
+  // Page gelée par le téléphone (autre appli ouverte longtemps) : on ne compte pas ce temps
+  if (rec.state === 'running' && gap > 5000) autoPause('appli mise en veille par le téléphone pendant ' + Math.round(gap / 1000) + ' s', rec.lastSec || nowSec());
+  // Home trainer déconnecté pendant la séance
+  if (rec.state === 'running' && trainer.dev && !trainer.connected && !linkOverride) {
+    autoPause('home trainer déconnecté', rec.lastSec || nowSec());
+    msg('Home trainer déconnecté : séance en pause, reconnexion en cours…');
+  }
+  // Reprise automatique dès que les données reviennent
+  if (rec.state === 'paused' && autoPaused && trainer.connected && fresh(live.tBike) && document.visibilityState === 'visible') resumeRun(true);
+  const dt = Math.min(Math.max(0, now - lastTick) / 1000, 5); lastTick = now; // resumeRun remet lastTick à zéro
   if (rec.state === 'running' && mode === 'erg' && workout && !wk.done) {
     wk.elapsed += dt;
     if (wk.elapsed >= workout.total) {
@@ -835,6 +962,19 @@ function render() {
   $('vLap').textContent = rec.lap + 1;
   $('vLapP').textContent = rec.lapN ? Math.round(rec.lapSum / rec.lapN) : '--';
 
+  // Bandeau liaison
+  const active = rec.state === 'running' || rec.state === 'paused';
+  const lost = active && !trainer.connected && !linkOverride;
+  $('bannerLink').hidden = !(lost || autoPaused);
+  if (lost || autoPaused) {
+    let t;
+    if (lost) t = (trainer.reconnecting ? 'Home trainer déconnecté : reconnexion en cours…' : 'Home trainer non connecté.') +
+      (autoPaused ? ' La séance est en pause et repartira toute seule dès que les données reviennent.' : '');
+    else t = 'Pause automatique : le téléphone avait mis l\'appli en veille. La séance repart dès que tu pédales (ou touche « Reprendre »).';
+    $('linkText').textContent = t;
+    $('btLinkRe').hidden = !lost;
+  }
+
   const free = freeControl();
   $('ergBlock').hidden = mode !== 'erg';
   $('gearBlock').hidden = !(mode === 'free' || (free && rec.state !== 'done' && rec.state !== 'paused'));
@@ -843,9 +983,9 @@ function render() {
   $('btLap').hidden = mode !== 'free';
   $('btStart').textContent = rec.state === 'running' ? 'Pause' : (rec.state === 'paused' ? 'Reprendre' : 'Démarrer');
   $('btStart').className = rec.state === 'running' ? '' : 'acc';
-  $('btStop').disabled = !(rec.state === 'running' || rec.state === 'paused');
+  $('btStop').disabled = !active;
   $('btExport').disabled = !rec.recs.length;
-  $('mErg').disabled = $('mFree').disabled = rec.state === 'running' || rec.state === 'paused';
+  $('mErg').disabled = $('mFree').disabled = active;
 
   $('ergEmpty').hidden = !!workout; $('ergFull').hidden = !workout;
   if (workout && mode === 'erg') {
@@ -909,14 +1049,10 @@ $('mFree').onclick = () => setMode('free');
 
 $('btStart').onclick = () => {
   audioInit();
-  if (rec.state === 'running') { // pause
-    rec.state = 'paused'; rec.pauseFrom = nowSec(); keepAwake(false); saveActivity(); msg('En pause.'); return;
+  if (rec.state === 'running') { // pause manuelle
+    rec.state = 'paused'; rec.pauseFrom = nowSec(); autoPaused = false; keepAwake(false); saveActivity(); msg('En pause.'); return;
   }
-  if (rec.state === 'paused') {
-    const s = nowSec();
-    if (rec.pauseFrom !== null && s > rec.pauseFrom) rec.pauses.push({ from: rec.pauseFrom, to: s });
-    rec.pauseFrom = null; rec.lastSec = Math.max(rec.lastSec, s - 1); rec.state = 'running'; lastTick = performance.now(); keepAwake(true); msg(''); return;
-  }
+  if (rec.state === 'paused') { resumeRun(false); return; }
   if (mode === 'erg' && !ftpOk()) { msg(FTP_MSG); return; }
   if (mode === 'erg' && !workout) { msg('Charge d\'abord une séance (onglet « Séance »), ou passe en mode libre.'); return; }
   if (rec.state === 'done' && rec.recs.length && !rec.exported && !confirm('L\'activité précédente n\'a pas été exportée. La remplacer ?')) return;
@@ -924,6 +1060,7 @@ $('btStart').onclick = () => {
   if (!trainer.connected) msg('Attention : home trainer non connecté, rien ne sera piloté.');
   else msg('');
   rec.state = 'running'; rec.startedAt = Date.now(); rec.lastSec = 0; rec.exported = false;
+  autoPaused = false; linkOverride = !trainer.connected;
   wk.elapsed = 0; wk.idx = -1; wk.done = false; wk.lastBeep = null;
   lastTick = performance.now(); keepAwake(true);
   if (mode === 'erg') { wk.idx = 0; beepLong(); }
@@ -932,7 +1069,7 @@ $('btStart').onclick = () => {
 $('btStop').onclick = () => {
   if (!confirm('Terminer l\'activité ?')) return;
   if (rec.state === 'paused' && rec.pauseFrom !== null) rec.pauseFrom = null;
-  rec.state = 'done'; keepAwake(false); saveActivity();
+  rec.state = 'done'; autoPaused = false; keepAwake(false); saveActivity();
   msg('Activité terminée : exporte le .fit.');
 };
 $('btLap').onclick = () => { if (rec.state === 'running') { newLap(); beepShort(); } };
@@ -958,8 +1095,96 @@ $('inGrade').onchange = () => { cfg.grade = Math.max(-5, Math.min(15, +$('inGrad
 
 // ---------------- Export FIT / sauvegarde ----------------
 function saveActivity() {
-  LS.set('activity', { recs: rec.recs.map(r => [r.t, r.p, r.hr, r.cad, r.v, r.d, r.lap]), pauses: rec.pauses, exported: rec.exported, startedAt: rec.startedAt, state: rec.state });
+  LS.set('activity', {
+    recs: rec.recs.map(r => [r.t, r.p, r.hr, r.cad, r.v, r.d, r.lap]), pauses: rec.pauses, exported: rec.exported, startedAt: rec.startedAt, state: rec.state,
+    ses: {
+      savedAt: Date.now(), mode, gear, lap: rec.lap, dist: rec.dist, lapSum: rec.lapSum, lapN: rec.lapN,
+      wk: workout ? { name: workout.name, src: workout.src, elapsed: wk.elapsed, idx: wk.idx, done: wk.done, bias: wk.bias } : null
+    }
+  });
+  archive();
 }
+
+// ---------------- Historique (IndexedDB : beaucoup plus de place que localStorage) ----------------
+const DB = {
+  db: null,
+  open() {
+    if (this.db) return Promise.resolve(this.db);
+    return new Promise((res, rej) => {
+      if (!window.indexedDB) return rej(new Error('stockage IndexedDB indisponible'));
+      const r = indexedDB.open('ergrcr', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('acts', { keyPath: 'id' });
+      r.onsuccess = () => { this.db = r.result; res(this.db); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  async run(mode, fn) {
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('acts', mode); const q = fn(t.objectStore('acts'));
+      t.oncomplete = () => res(q ? q.result : undefined); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    });
+  },
+  put(a) { return this.run('readwrite', s => s.put(a)); },
+  all() { return this.run('readonly', s => s.getAll()); },
+  get(id) { return this.run('readonly', s => s.get(id)); },
+  del(id) { return this.run('readwrite', s => s.delete(id)); }
+};
+// recs au format compact [[t,p,hr,cad,v,d,lap], ...]
+function packAct(packed, pauses, meta) {
+  const recs = packed.map(x => ({ p: x[1], hr: x[2], cad: x[3], v: x[4] }));
+  const s = recStats(recs);
+  return Object.assign({ id: packed[0][0], dur: packed.length, dist: packed[packed.length - 1][5],
+    avgP: Math.round(s.avgP || 0), kj: Math.round(s.kj), avgH: s.avgH ? Math.round(s.avgH) : null, avgC: s.avgC ? Math.round(s.avgC) : null,
+    recs: packed, pauses: pauses || [] }, meta);
+}
+function archive() {
+  if (!rec.recs.length) return;
+  const a = packAct(rec.recs.map(r => [r.t, r.p, r.hr, r.cad, r.v, r.d, r.lap]), rec.pauses,
+    { name: mode === 'erg' && workout ? workout.name : 'Mode libre', state: rec.state, exported: rec.exported });
+  DB.put(a).catch(e => log('Historique : ' + e.message));
+}
+const unpack = a => a.recs.map(x => ({ t: x[0], p: x[1], hr: x[2], cad: x[3], v: x[4], d: x[5], lap: x[6] }));
+async function showHist() {
+  const box = $('histList'); box.textContent = 'Chargement…';
+  let acts;
+  try { acts = await DB.all(); } catch (e) { box.textContent = 'Historique indisponible : ' + e.message; return; }
+  acts.sort((a, b) => b.id - a.id);
+  const curId = rec.recs.length ? rec.recs[0].t : null;
+  const activeNow = rec.state === 'running' || rec.state === 'paused';
+  box.innerHTML = acts.length ? '' : '<p class="muted">Aucune activité enregistrée pour l\'instant.</p>';
+  for (const a of acts) {
+    const d = new Date(a.id * 1000);
+    const live = activeNow && a.id === curId;
+    const el = document.createElement('div'); el.className = 'act';
+    el.innerHTML = '<div class="t"></div><div class="muted i"></div><div class="row"><button class="ok ex">Exporter le .fit</button><button class="rm">Supprimer</button></div>';
+    el.querySelector('.t').textContent = d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) + ' · ' +
+      d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) + ' · ' + (a.name || 'Activité');
+    el.querySelector('.i').innerHTML = esc(fmtTime(a.dur) + ' · ' + (a.dist / 1000).toFixed(1).replace('.', ',') + ' km · ' + a.avgP + ' W moy. · ' + a.kj + ' kJ' +
+      (a.avgH ? ' · FC ' + a.avgH : '') + (a.avgC ? ' · ' + a.avgC + ' rpm' : '') + (a.exported ? ' · exportée' : '')) +
+      (live ? ' · <span class="live">en cours</span>' : (a.state === 'running' || a.state === 'paused' ? ' · <span class="live">interrompue</span>' : ''));
+    el.querySelector('.ex').onclick = async () => {
+      try {
+        const full = await DB.get(a.id); const name = downloadFit(unpack(full), full.pauses);
+        full.exported = true; await DB.put(full); el.querySelector('.i').append(' · exportée');
+        $('histInfo').textContent = 'Fichier ' + name + ' créé (dans Téléchargements).';
+      } catch (e) { $('histInfo').textContent = 'Export impossible : ' + e.message; }
+    };
+    const rm = el.querySelector('.rm');
+    rm.disabled = live;
+    rm.onclick = async () => {
+      if (!confirm('Supprimer définitivement l\'activité du ' + d.toLocaleString('fr-FR') + ' ?')) return;
+      try { await DB.del(a.id); el.remove(); } catch (e) { $('histInfo').textContent = 'Suppression impossible : ' + e.message; }
+    };
+    box.appendChild(el);
+  }
+  try {
+    const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : null;
+    $('histInfo').textContent = acts.length + ' activité(s)' + (est && est.usage ? ' · ' + (est.usage / 1e6).toFixed(1).replace('.', ',') + ' Mo utilisés' : '') +
+      '. Gardées sur ce téléphone, dans Chrome : effacer les données du site les supprime.';
+  } catch (e) {}
+}
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(ok => log('Stockage durable : ' + (ok ? 'oui' : 'non (Chrome décide)'))); } catch (e) {}
 function downloadFit(recs, pauses) {
   const bytes = buildFit(recs, pauses, -new Date(recs[0].t * 1000).getTimezoneOffset() * 60);
   const d = new Date(recs[0].t * 1000), z = n => String(n).padStart(2, '0');
@@ -979,6 +1204,7 @@ $('btExport').onclick = () => {
 function resetActivity() {
   Object.assign(rec, { state: 'idle', recs: [], pauses: [], lap: 0, dist: 0, lastSec: 0, pauseFrom: null, lapSum: 0, lapN: 0, exported: false, startedAt: null });
   wk.elapsed = 0; wk.idx = -1; wk.done = false; wk.lastBeep = null;
+  autoPaused = false;
   LS.del('activity'); render(); drawProfile();
 }
 $('btNewAct').onclick = () => {
@@ -986,13 +1212,38 @@ $('btNewAct').onclick = () => {
   if (rec.recs.length && !rec.exported && !confirm('L\'activité n\'a pas été exportée. L\'effacer quand même ?')) return;
   resetActivity(); msg('');
 };
-// Récupération d'une activité non exportée (page fermée ou rechargée)
+// Récupération d'une activité non exportée (page fermée, rechargée ou supprimée par le téléphone)
 (function recover() {
   const a = LS.get('activity', null);
+  if (a && a.recs && a.recs.length) { // la met aussi dans l'historique si elle n'y est pas
+    const id = a.recs[0][0];
+    DB.get(id).then(x => { if (!x) return DB.put(packAct(a.recs, a.pauses, { name: a.ses && a.ses.wk && a.ses.mode !== 'free' ? a.ses.wk.name : (a.ses ? 'Mode libre' : 'Activité'), state: a.state, exported: !!a.exported })); })
+      .catch(e => log('Historique : ' + e.message));
+  }
   if (!a || !a.recs || !a.recs.length || a.exported) return;
   const recs = a.recs.map(x => ({ t: x[0], p: x[1], hr: x[2], cad: x[3], v: x[4], d: x[5], lap: x[6] }));
-  $('recoverText').textContent = 'Activité non exportée du ' + new Date(recs[0].t * 1000).toLocaleString('fr-FR') + ' (' + fmtTime(recs.length) + ').';
+  const last = recs[recs.length - 1].t;
+  const canResume = (a.state === 'running' || a.state === 'paused') && a.ses && Date.now() / 1000 - last < 3 * 3600;
+  $('recoverText').textContent = (canResume ? 'Activité interrompue' : 'Activité non exportée') + ' du ' + new Date(recs[0].t * 1000).toLocaleString('fr-FR') + ' (' + fmtTime(recs.length) + ' enregistrées)' +
+    (canResume ? '. « Reprendre » la relance en pause là où elle s\'était arrêtée.' : '.');
   $('bannerRecover').hidden = false;
+  $('btRecoverResume').hidden = !canResume;
+  $('btRecoverResume').onclick = () => {
+    const ses = a.ses;
+    Object.assign(rec, { state: 'paused', recs, pauses: a.pauses || [], lap: ses.lap || 0, dist: ses.dist || recs[recs.length - 1].d,
+      lapSum: ses.lapSum || 0, lapN: ses.lapN || 0, lastSec: last, pauseFrom: last, exported: false, startedAt: a.startedAt });
+    if (ses.wk && ses.wk.src) {
+      const m = makeWorkout(ses.wk.name, ses.wk.src);
+      if (m.w) { workout = m.w; Object.assign(wk, { elapsed: ses.wk.elapsed || 0, idx: ses.wk.idx, done: !!ses.wk.done, bias: ses.wk.bias || 0, lastBeep: null }); }
+    }
+    gear = ses.gear || 14;
+    setMode(ses.mode || 'erg');
+    autoPaused = true; linkOverride = false;
+    $('bannerRecover').hidden = true;
+    msg('Activité reprise, en pause. Reconnecte le home trainer : la séance repart dès que tu pédales (ou touche « Reprendre »).');
+    log('Activité restaurée après rechargement de la page.');
+    reconnectKnown();
+  };
   $('btRecoverExport').onclick = () => { try { downloadFit(recs, a.pauses || []); a.exported = true; LS.set('activity', a); $('bannerRecover').hidden = true; } catch (e) { alert('Export impossible : ' + e.message); } };
   $('btRecoverDrop').onclick = () => { if (confirm('Effacer cette activité ?')) { LS.del('activity'); $('bannerRecover').hidden = true; } };
 })();
@@ -1066,17 +1317,18 @@ $('btCopyLog').onclick = () => { navigator.clipboard.writeText(logLines.join('\n
 
 // ---------------- Navigation ----------------
 function show(v) {
-  ['Ride', 'Work', 'Set'].forEach(k => { $('v' + k).classList.toggle('show', k === v); $('n' + k).classList.toggle('on', k === v); });
+  ['Ride', 'Work', 'Hist', 'Set'].forEach(k => { $('v' + k).classList.toggle('show', k === v); $('n' + k).classList.toggle('on', k === v); });
   if (v === 'Ride') drawProfile();
 }
 $('nRide').onclick = () => show('Ride');
 $('nWork').onclick = () => { show('Work'); check(); };
 $('nSet').onclick = () => show('Set');
+$('nHist').onclick = () => { show('Hist'); showHist(); };
 
 window.addEventListener('beforeunload', e => { if (rec.state === 'running' || rec.state === 'paused') { saveActivity(); e.preventDefault(); e.returnValue = ''; } });
 if (!navigator.bluetooth) { $('bannerNoBt').hidden = false; log('navigator.bluetooth absent (navigateur ou adresse non compatible).'); }
 else log('Bluetooth web disponible. Contexte sécurisé : ' + window.isSecureContext);
-window.ergDebug = { live, rec, wk, cfg, trainer, curCad, curPower, freeControl, get gear() { return gear; } };
+window.ergDebug = { live, rec, wk, cfg, trainer, hrm, curCad, curPower, freeControl, get gear() { return gear; }, get autoPaused() { return autoPaused; } };
 render();
 }
 </script>
